@@ -6,6 +6,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.BroadcastReceiver
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
@@ -37,19 +39,36 @@ class TimerService : Service() {
 
         private const val KEY_PHASE = "phase"
         private const val KEY_DEADLINE = "deadline"
-        private const val KEY_VERSION = "state_version"
+        private const val KEY_REMAINING = "remaining"
+        private const val KEY_SLEEPING = "sleeping"
 
-        private const val VERSION = 3
         private const val PLAY = "PLAY"
         private const val REST = "REST"
     }
 
+    private var currentPhase = PLAY
+    private var sleeping = false
+    private var receiverRegistered = false
+
     private val playRunnable = Runnable {
-        startRest()
+        if (!sleeping && currentPhase == PLAY) {
+            startRest()
+        }
     }
 
     private val restRunnable = Runnable {
-        startPlay()
+        if (!sleeping && currentPhase == REST) {
+            startPlay()
+        }
+    }
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> onSleep()
+                Intent.ACTION_SCREEN_ON -> onWake()
+            }
+        }
     }
 
     override fun onCreate() {
@@ -59,6 +78,25 @@ class TimerService : Service() {
             getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
         createNotification()
+        registerScreenReceiver()
+    }
+
+    private fun registerScreenReceiver() {
+        if (receiverRegistered) return
+
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(screenReceiver, filter)
+        }
+
+        receiverRegistered = true
     }
 
     private fun createNotification() {
@@ -107,86 +145,95 @@ class TimerService : Service() {
         }
 
         when (intent?.action) {
-
-            ACTION_START -> {
-                startPlay()
-            }
-
-            ACTION_BOOT -> {
-                restoreAfterBoot()
-            }
-
-            else -> {
-                restoreState()
-            }
+            ACTION_START -> startPlay()
+            ACTION_BOOT -> restoreAfterBoot()
+            else -> restoreState()
         }
 
         return START_STICKY
     }
 
-    private fun saveState(phase: String, deadline: Long) {
+    private fun saveState(
+        phase: String,
+        deadline: Long,
+        remaining: Long = 0L,
+        isSleeping: Boolean = false
+    ) {
         prefs.edit()
-            .putInt(KEY_VERSION, VERSION)
             .putString(KEY_PHASE, phase)
             .putLong(KEY_DEADLINE, deadline)
+            .putLong(KEY_REMAINING, remaining)
+            .putBoolean(KEY_SLEEPING, isSleeping)
             .commit()
     }
 
-    // 電視開機後恢復計時
     private fun restoreAfterBoot() {
-
-        val phase = prefs.getString(KEY_PHASE, null)
+        val phase = prefs.getString(KEY_PHASE, PLAY) ?: PLAY
         val deadline = prefs.getLong(KEY_DEADLINE, 0L)
-
         val now = System.currentTimeMillis()
 
         if (phase == REST && deadline > now) {
-
-            // 原本正在休息：保留剩餘休息時間
+            currentPhase = REST
+            sleeping = false
             resumeRest(deadline)
-
         } else {
-
-            // 原本正在播放：重新計算40分鐘
             startPlay()
         }
     }
 
-    // 服務意外重啟後恢復計時
     private fun restoreState() {
-
-        val phase = prefs.getString(KEY_PHASE, null)
+        val phase = prefs.getString(KEY_PHASE, PLAY) ?: PLAY
         val deadline = prefs.getLong(KEY_DEADLINE, 0L)
 
-        val now = System.currentTimeMillis()
+        if (phase == REST && deadline > System.currentTimeMillis()) {
+            currentPhase = REST
+            resumeRest(deadline)
+        } else {
+            startPlay()
+        }
+    }
 
-        when (phase) {
+    private fun onSleep() {
+        if (sleeping) return
 
-            PLAY -> {
-                // 播放階段重新計算40分鐘
-                startPlay()
-            }
+        sleeping = true
+
+        val deadline = prefs.getLong(KEY_DEADLINE, 0L)
+        val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+
+        handler.removeCallbacks(playRunnable)
+        handler.removeCallbacks(restRunnable)
+
+        saveState(currentPhase, deadline, remaining, true)
+
+        if (currentPhase == REST) {
+            removeBlackScreen()
+        }
+    }
+
+    private fun onWake() {
+        if (!sleeping) return
+
+        sleeping = false
+
+        when (currentPhase) {
+            PLAY -> startPlay()
 
             REST -> {
-                if (deadline > now) {
-                    // 休息階段保留剩餘時間
-                    resumeRest(deadline)
-                } else {
-                    startPlay()
-                }
-            }
-
-            else -> {
-                startPlay()
+                val remaining = prefs.getLong(KEY_REMAINING, 0L)
+                resumeRest(
+                    System.currentTimeMillis() + remaining
+                )
             }
         }
     }
 
-    // 開始播放40分鐘
     private fun startPlay() {
-
         handler.removeCallbacks(playRunnable)
         handler.removeCallbacks(restRunnable)
+
+        currentPhase = PLAY
+        sleeping = false
 
         removeBlackScreen()
 
@@ -197,28 +244,12 @@ class TimerService : Service() {
         handler.postDelayed(playRunnable, playTime)
     }
 
-    // 恢復播放計時
-    private fun resumePlay(deadline: Long) {
-
-        handler.removeCallbacks(playRunnable)
-        handler.removeCallbacks(restRunnable)
-
-        removeBlackScreen()
-
-        val remaining = deadline - System.currentTimeMillis()
-
-        if (remaining > 0) {
-            handler.postDelayed(playRunnable, remaining)
-        } else {
-            startRest()
-        }
-    }
-
-    // 開始休息15分鐘
     private fun startRest() {
-
         handler.removeCallbacks(playRunnable)
         handler.removeCallbacks(restRunnable)
+
+        currentPhase = REST
+        sleeping = false
 
         val deadline = System.currentTimeMillis() + restTime
 
@@ -229,15 +260,16 @@ class TimerService : Service() {
         handler.postDelayed(restRunnable, restTime)
     }
 
-    // 恢復剩餘休息時間
     private fun resumeRest(deadline: Long) {
-
         handler.removeCallbacks(playRunnable)
         handler.removeCallbacks(restRunnable)
+
+        currentPhase = REST
 
         val remaining = deadline - System.currentTimeMillis()
 
         if (remaining > 0) {
+            saveState(REST, deadline)
             showBlackScreen()
             handler.postDelayed(restRunnable, remaining)
         } else {
@@ -245,9 +277,7 @@ class TimerService : Service() {
         }
     }
 
-    // 顯示黑屏
     private fun showBlackScreen() {
-
         if (blackScreen != null) return
 
         val view = View(this)
@@ -272,9 +302,7 @@ class TimerService : Service() {
         }
     }
 
-    // 移除黑屏
     private fun removeBlackScreen() {
-
         blackScreen?.let {
             try {
                 windowManager.removeView(it)
@@ -287,6 +315,14 @@ class TimerService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(screenReceiver)
+            } catch (e: Exception) {
+            }
+        }
+
         removeBlackScreen()
         super.onDestroy()
     }
